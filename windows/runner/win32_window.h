@@ -94,14 +94,16 @@ class Win32Window {
   // resize synchronization timed out (flutter/flutter#188665).
   void ApplyChildResize(const RECT& rect);
 
+  // Returns max(500, 2500 / current CPU frequency in GHz) milliseconds.
+  // Battery/power throttling slows surface reconstruction, so the backoff
+  // must scale inversely with the current clock speed.
+  static ULONGLONG ComputeResizeBackoffMs();
+
   static constexpr UINT_PTR kResizeThrottleTimerId = 0x4651;
   // OnWindowSizeChanged blocks up to kWindowResizeTimeout (100ms). If the
   // synchronous MoveWindow took >= 90ms, treat it as a timeout: the raster
   // thread may still be destroying/recreating the EGL surface.
   static constexpr ULONGLONG kResizeTimeoutThresholdMs = 90;
-  // Wait long enough for the raster thread to finish surface destruction and
-  // recreation before allowing another resize.
-  static constexpr ULONGLONG kResizeBackoffMs = 400;
 
   bool quit_on_close_ = false;
 

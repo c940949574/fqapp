@@ -1,5 +1,8 @@
 #include "win32_window.h"
 
+#include <algorithm>
+#include <cmath>
+#include <vector>
 #include <dwmapi.h>
 #include <flutter_windows.h>
 
@@ -287,6 +290,54 @@ Win32Window* Win32Window::GetThisFromHandle(HWND const window) noexcept {
       GetWindowLongPtr(window, GWLP_USERDATA));
 }
 
+namespace {
+
+// Mirrors PROCESSOR_POWER_INFORMATION from winnt.h; resolved dynamically so
+// no extra import library is required.
+struct ProcessorPowerInfo {
+  ULONG Number;
+  ULONG MaxMhz;
+  ULONG CurrentMhz;
+  ULONG MhzLimit;
+  ULONG MaxIdleState;
+  ULONG CurrentIdleState;
+};
+
+using CallNtPowerInformationFn = LONG(WINAPI*)(
+    INT, PVOID, ULONG, PVOID, ULONG);
+
+double CurrentCpuFrequencyGhz() {
+  HMODULE mod = GetModuleHandleW(L"powrprof.dll");
+  if (!mod) mod = LoadLibraryW(L"powrprof.dll");
+  if (!mod) return 0.0;
+  auto fn = reinterpret_cast<CallNtPowerInformationFn>(
+      GetProcAddress(mod, "CallNtPowerInformation"));
+  if (!fn) return 0.0;
+
+  SYSTEM_INFO si = {};
+  GetSystemInfo(&si);
+  const DWORD count = std::max<DWORD>(1, si.dwNumberOfProcessors);
+  std::vector<ProcessorPowerInfo> info(count, {});
+  constexpr int kProcessorInformation = 11;
+  const LONG status = fn(kProcessorInformation, nullptr, 0, info.data(),
+                         static_cast<ULONG>(info.size() * sizeof(ProcessorPowerInfo)));
+  if (status < 0) return 0.0;
+
+  ULONG max_mhz = 0;
+  for (const auto& entry : info) {
+    max_mhz = std::max(max_mhz, entry.CurrentMhz);
+  }
+  return max_mhz / 1000.0;
+}
+
+}  // namespace
+
+ULONGLONG Win32Window::ComputeResizeBackoffMs() {
+  const double ghz = CurrentCpuFrequencyGhz();
+  const double ms = ghz > 0.01 ? std::max(500.0, 2500.0 / ghz) : 1000.0;
+  return static_cast<ULONGLONG>(std::ceil(ms));
+}
+
 void Win32Window::ApplyChildResize(const RECT& rect) {
   if (child_content_ == nullptr) return;
   const ULONGLONG start = GetTickCount64();
@@ -297,9 +348,9 @@ void Win32Window::ApplyChildResize(const RECT& rect) {
   // where OnWindowSizeChanged blocks up to 100ms waiting for the raster
   // thread. A long block means the wait timed out and resize_status_ is still
   // kResizeStarted; the raster thread may still be destroying the EGL surface.
-  // Defer the next resize until it has settled.
+  // Defer the next resize by a frequency-scaled backoff until it has settled.
   if (end - start >= kResizeTimeoutThresholdMs) {
-    resize_backoff_until_ = end + kResizeBackoffMs;
+    resize_backoff_until_ = end + ComputeResizeBackoffMs();
   }
 }
 
