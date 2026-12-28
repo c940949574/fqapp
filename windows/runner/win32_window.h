@@ -90,20 +90,14 @@ class Win32Window {
   // Update the window frame's theme to match the system theme.
   static void UpdateTheme(HWND const window);
 
-  // Submits a child-window resize and detects whether the engine's 100ms
-  // resize synchronization timed out (flutter/flutter#188665).
+  // Submits a child-window resize and enforces a fixed minimum interval
+  // between consecutive submissions (flutter/flutter#188665/#188664).
   void ApplyChildResize(const RECT& rect);
 
-  // Returns max(500, 2500 / current CPU frequency in GHz) milliseconds.
-  // Battery/power throttling slows surface reconstruction, so the backoff
-  // must scale inversely with the current clock speed.
-  static ULONGLONG ComputeResizeBackoffMs();
-
   static constexpr UINT_PTR kResizeThrottleTimerId = 0x4651;
-  // OnWindowSizeChanged blocks up to kWindowResizeTimeout (100ms). If the
-  // synchronous MoveWindow took >= 90ms, treat it as a timeout: the raster
-  // thread may still be destroying/recreating the EGL surface.
-  static constexpr ULONGLONG kResizeTimeoutThresholdMs = 90;
+  // Hard rate limit: at most one child-window resize per 100ms, with only the
+  // latest requested client rect kept as pending.
+  static constexpr ULONGLONG kResizeIntervalMs = 100;
 
   bool quit_on_close_ = false;
 
@@ -113,7 +107,7 @@ class Win32Window {
   // window handle for hosted content.
   HWND child_content_ = nullptr;
 
-  ULONGLONG resize_backoff_until_ = 0;
+  ULONGLONG next_resize_tick_ = 0;
   UINT_PTR resize_timer_ = 0;
   bool has_pending_resize_ = false;
   RECT pending_client_rect_ = {};

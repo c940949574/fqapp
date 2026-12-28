@@ -1,8 +1,5 @@
 #include "win32_window.h"
 
-#include <algorithm>
-#include <cmath>
-#include <vector>
 #include <dwmapi.h>
 #include <flutter_windows.h>
 
@@ -189,7 +186,7 @@ Win32Window::MessageHandler(HWND hwnd,
         resize_timer_ = 0;
       }
       has_pending_resize_ = false;
-      resize_backoff_until_ = 0;
+      next_resize_tick_ = 0;
       window_handle_ = nullptr;
       Destroy();
       if (quit_on_close_) {
@@ -210,30 +207,24 @@ Win32Window::MessageHandler(HWND hwnd,
     case WM_SIZE: {
       RECT rect = GetClientArea();
       if (child_content_ != nullptr) {
-        // The Flutter Windows engine's OnWindowSizeChanged blocks the platform
-        // thread for at most kWindowResizeTimeout (100ms) waiting for the
-        // raster thread to finish recreating the EGL surface. If that wait
-        // times out and a second resize arrives while the raster thread is
-        // still destroying the old surface, it crashes
-        // (flutter/flutter#188665). ApplyChildResize measures the blocking
-        // duration and enters a backoff whenever a timeout is detected, so
-        // a second resize is never issued during that window.
+        // Keep only the latest requested size in a single pending slot and
+        // submit at most one child resize per kResizeIntervalMs. This bounds
+        // how often the engine can destroy/recreate its EGL surface
+        // (flutter/flutter#188665, #188664).
+        pending_client_rect_ = rect;
+        has_pending_resize_ = true;
         const ULONGLONG now = GetTickCount64();
-        if (now >= resize_backoff_until_) {
+        if (now >= next_resize_tick_) {
           if (resize_timer_) {
             KillTimer(hwnd, kResizeThrottleTimerId);
             resize_timer_ = 0;
           }
           has_pending_resize_ = false;
-          ApplyChildResize(rect);
-        } else {
-          pending_client_rect_ = rect;
-          has_pending_resize_ = true;
-          if (!resize_timer_) {
-            const UINT delay = static_cast<UINT>(resize_backoff_until_ - now);
-            resize_timer_ = SetTimer(hwnd, kResizeThrottleTimerId,
-                                     delay == 0 ? 1 : delay, nullptr);
-          }
+          ApplyChildResize(pending_client_rect_);
+        } else if (!resize_timer_) {
+          const UINT delay = static_cast<UINT>(next_resize_tick_ - now);
+          resize_timer_ = SetTimer(hwnd, kResizeThrottleTimerId,
+                                   delay == 0 ? 1 : delay, nullptr);
         }
       }
       return 0;
@@ -246,8 +237,8 @@ Win32Window::MessageHandler(HWND hwnd,
           resize_timer_ = 0;
         }
         const ULONGLONG now = GetTickCount64();
-        if (now < resize_backoff_until_) {
-          const UINT delay = static_cast<UINT>(resize_backoff_until_ - now);
+        if (now < next_resize_tick_) {
+          const UINT delay = static_cast<UINT>(next_resize_tick_ - now);
           resize_timer_ = SetTimer(hwnd, kResizeThrottleTimerId,
                                    delay == 0 ? 1 : delay, nullptr);
         } else if (has_pending_resize_) {
@@ -290,68 +281,11 @@ Win32Window* Win32Window::GetThisFromHandle(HWND const window) noexcept {
       GetWindowLongPtr(window, GWLP_USERDATA));
 }
 
-namespace {
-
-// Mirrors PROCESSOR_POWER_INFORMATION from winnt.h; resolved dynamically so
-// no extra import library is required.
-struct ProcessorPowerInfo {
-  ULONG Number;
-  ULONG MaxMhz;
-  ULONG CurrentMhz;
-  ULONG MhzLimit;
-  ULONG MaxIdleState;
-  ULONG CurrentIdleState;
-};
-
-using CallNtPowerInformationFn = LONG(WINAPI*)(
-    INT, PVOID, ULONG, PVOID, ULONG);
-
-double CurrentCpuFrequencyGhz() {
-  HMODULE mod = GetModuleHandleW(L"powrprof.dll");
-  if (!mod) mod = LoadLibraryW(L"powrprof.dll");
-  if (!mod) return 0.0;
-  auto fn = reinterpret_cast<CallNtPowerInformationFn>(
-      GetProcAddress(mod, "CallNtPowerInformation"));
-  if (!fn) return 0.0;
-
-  SYSTEM_INFO si = {};
-  GetSystemInfo(&si);
-  const DWORD count = std::max<DWORD>(1, si.dwNumberOfProcessors);
-  std::vector<ProcessorPowerInfo> info(count, {});
-  constexpr int kProcessorInformation = 11;
-  const LONG status = fn(kProcessorInformation, nullptr, 0, info.data(),
-                         static_cast<ULONG>(info.size() * sizeof(ProcessorPowerInfo)));
-  if (status < 0) return 0.0;
-
-  ULONG max_mhz = 0;
-  for (const auto& entry : info) {
-    max_mhz = std::max(max_mhz, entry.CurrentMhz);
-  }
-  return max_mhz / 1000.0;
-}
-
-}  // namespace
-
-ULONGLONG Win32Window::ComputeResizeBackoffMs() {
-  const double ghz = CurrentCpuFrequencyGhz();
-  const double ms = ghz > 0.01 ? std::max(500.0, 2500.0 / ghz) : 1000.0;
-  return static_cast<ULONGLONG>(std::ceil(ms));
-}
-
 void Win32Window::ApplyChildResize(const RECT& rect) {
   if (child_content_ == nullptr) return;
-  const ULONGLONG start = GetTickCount64();
   MoveWindow(child_content_, rect.left, rect.top, rect.right - rect.left,
              rect.bottom - rect.top, TRUE);
-  const ULONGLONG end = GetTickCount64();
-  // MoveWindow synchronously delivers WM_SIZE to the engine's child window,
-  // where OnWindowSizeChanged blocks up to 100ms waiting for the raster
-  // thread. A long block means the wait timed out and resize_status_ is still
-  // kResizeStarted; the raster thread may still be destroying the EGL surface.
-  // Defer the next resize by a frequency-scaled backoff until it has settled.
-  if (end - start >= kResizeTimeoutThresholdMs) {
-    resize_backoff_until_ = end + ComputeResizeBackoffMs();
-  }
+  next_resize_tick_ = GetTickCount64() + kResizeIntervalMs;
 }
 
 void Win32Window::SetChildContent(HWND content) {
