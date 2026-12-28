@@ -906,7 +906,14 @@ class DesktopPlatform with WindowListener {
 
   @override
   void onWindowResize() {
-    _scheduleSaveWindowBounds();
+    // WM_SIZING fires on every frame of a drag. In mini window mode the engine
+    // has only 100ms to complete surface recreation; reading bounds and
+    // writing SharedPreferences on the UI thread during that window can push
+    // the resize past the timeout (flutter/flutter#188665). Persist once on
+    // onWindowResized (WM_EXITSIZEMOVE) instead.
+    if (miniWindowMode.value == DesktopMiniWindowMode.none) {
+      _scheduleSaveWindowBounds();
+    }
   }
 
   @override
