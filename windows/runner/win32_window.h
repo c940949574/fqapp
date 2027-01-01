@@ -90,6 +90,15 @@ class Win32Window {
   // Update the window frame's theme to match the system theme.
   static void UpdateTheme(HWND const window);
 
+  // Submits a child-window resize and enforces a fixed minimum interval
+  // between consecutive submissions (flutter/flutter#188665/#188664).
+  void ApplyChildResize(const RECT& rect);
+
+  static constexpr UINT_PTR kResizeThrottleTimerId = 0x4651;
+  // Hard rate limit: at most one child-window resize per 100ms, with only the
+  // latest requested client rect kept as pending.
+  static constexpr ULONGLONG kResizeIntervalMs = 100;
+
   bool quit_on_close_ = false;
 
   // window handle for top level window.
@@ -97,6 +106,11 @@ class Win32Window {
 
   // window handle for hosted content.
   HWND child_content_ = nullptr;
+
+  ULONGLONG next_resize_tick_ = 0;
+  UINT_PTR resize_timer_ = 0;
+  bool has_pending_resize_ = false;
+  RECT pending_client_rect_ = {};
 };
 
 #endif  // RUNNER_WIN32_WINDOW_H_

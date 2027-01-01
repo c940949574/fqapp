@@ -181,6 +181,12 @@ Win32Window::MessageHandler(HWND hwnd,
                             LPARAM const lparam) noexcept {
   switch (message) {
     case WM_DESTROY:
+      if (resize_timer_) {
+        KillTimer(hwnd, kResizeThrottleTimerId);
+        resize_timer_ = 0;
+      }
+      has_pending_resize_ = false;
+      next_resize_tick_ = 0;
       window_handle_ = nullptr;
       Destroy();
       if (quit_on_close_) {
@@ -201,11 +207,47 @@ Win32Window::MessageHandler(HWND hwnd,
     case WM_SIZE: {
       RECT rect = GetClientArea();
       if (child_content_ != nullptr) {
-        // Size and position the child window.
-        MoveWindow(child_content_, rect.left, rect.top, rect.right - rect.left,
-                   rect.bottom - rect.top, TRUE);
+        // Keep only the latest requested size in a single pending slot and
+        // submit at most one child resize per kResizeIntervalMs. This bounds
+        // how often the engine can destroy/recreate its EGL surface
+        // (flutter/flutter#188665, #188664).
+        pending_client_rect_ = rect;
+        has_pending_resize_ = true;
+        const ULONGLONG now = GetTickCount64();
+        if (now >= next_resize_tick_) {
+          if (resize_timer_) {
+            KillTimer(hwnd, kResizeThrottleTimerId);
+            resize_timer_ = 0;
+          }
+          has_pending_resize_ = false;
+          ApplyChildResize(pending_client_rect_);
+        } else if (!resize_timer_) {
+          const UINT delay = static_cast<UINT>(next_resize_tick_ - now);
+          resize_timer_ = SetTimer(hwnd, kResizeThrottleTimerId,
+                                   delay == 0 ? 1 : delay, nullptr);
+        }
       }
       return 0;
+    }
+
+    case WM_TIMER: {
+      if (wparam == kResizeThrottleTimerId) {
+        if (resize_timer_) {
+          KillTimer(hwnd, kResizeThrottleTimerId);
+          resize_timer_ = 0;
+        }
+        const ULONGLONG now = GetTickCount64();
+        if (now < next_resize_tick_) {
+          const UINT delay = static_cast<UINT>(next_resize_tick_ - now);
+          resize_timer_ = SetTimer(hwnd, kResizeThrottleTimerId,
+                                   delay == 0 ? 1 : delay, nullptr);
+        } else if (has_pending_resize_) {
+          has_pending_resize_ = false;
+          ApplyChildResize(pending_client_rect_);
+        }
+        return 0;
+      }
+      break;
     }
 
     case WM_ACTIVATE:
@@ -239,13 +281,19 @@ Win32Window* Win32Window::GetThisFromHandle(HWND const window) noexcept {
       GetWindowLongPtr(window, GWLP_USERDATA));
 }
 
+void Win32Window::ApplyChildResize(const RECT& rect) {
+  if (child_content_ == nullptr) return;
+  MoveWindow(child_content_, rect.left, rect.top, rect.right - rect.left,
+             rect.bottom - rect.top, TRUE);
+  next_resize_tick_ = GetTickCount64() + kResizeIntervalMs;
+}
+
 void Win32Window::SetChildContent(HWND content) {
   child_content_ = content;
   SetParent(content, window_handle_);
   RECT frame = GetClientArea();
 
-  MoveWindow(content, frame.left, frame.top, frame.right - frame.left,
-             frame.bottom - frame.top, true);
+  ApplyChildResize(frame);
 
   SetFocus(child_content_);
 }
